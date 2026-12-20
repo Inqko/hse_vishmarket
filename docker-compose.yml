@@ -1,0 +1,118 @@
+x-postgres: &postgres
+  image: postgres:17-alpine
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+    interval: 3s
+    timeout: 3s
+    retries: 20
+
+x-health: &health
+  test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+  interval: 3s
+  timeout: 3s
+  retries: 20
+
+x-amqp: &amqp amqp://market:${RABBIT_PASSWORD:-market}@rabbitmq:5672/
+x-orders: &orders postgres://orders:${ORDERS_PASSWORD:-orders}@orders-db:5432/orders?sslmode=disable&connect_timeout=5
+x-payments: &payments postgres://payments:${PAYMENTS_PASSWORD:-payments}@payments-db:5432/payments?sslmode=disable&connect_timeout=5
+
+services:
+  orders-db:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: orders
+      POSTGRES_DB: orders
+      POSTGRES_PASSWORD: ${ORDERS_PASSWORD:-orders}
+    volumes:
+      - orders-data:/var/lib/postgresql/data
+      - ./orders/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./internal/events/outbox.sql:/docker-entrypoint-initdb.d/02-outbox.sql:ro
+
+  payments-db:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: payments
+      POSTGRES_DB: payments
+      POSTGRES_PASSWORD: ${PAYMENTS_PASSWORD:-payments}
+    volumes:
+      - payments-data:/var/lib/postgresql/data
+      - ./payments/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./internal/events/outbox.sql:/docker-entrypoint-initdb.d/02-outbox.sql:ro
+
+  rabbitmq:
+    image: rabbitmq:4-alpine
+    hostname: rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: market
+      RABBITMQ_DEFAULT_PASS: ${RABBIT_PASSWORD:-market}
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  orders:
+    build:
+      context: .
+      dockerfile: orders/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: *orders
+      AMQP_URL: *amqp
+    depends_on:
+      orders-db: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+    healthcheck: *health
+
+  payments:
+    build:
+      context: .
+      dockerfile: payments/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: *payments
+      AMQP_URL: *amqp
+    depends_on:
+      payments-db: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+    healthcheck: *health
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    restart: unless-stopped
+    environment:
+      ORDERS_URL: http://orders:8080
+      PAYMENTS_URL: http://payments:8080
+    depends_on:
+      orders: {condition: service_healthy}
+      payments: {condition: service_healthy}
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    healthcheck:
+      <<: *health
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "--header=X-User-ID: health", "http://127.0.0.1:8080/orders"]
+
+  tests:
+    profiles: [test]
+    build:
+      context: .
+      dockerfile: integration/Dockerfile
+    environment:
+      TEST_ORDERS_URL: *orders
+      TEST_PAYMENTS_URL: *payments
+      TEST_AMQP_URL: *amqp
+    depends_on:
+      orders-db: {condition: service_healthy}
+      payments-db: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+
+volumes:
+  orders-data:
+  payments-data:
+  rabbit-data:
